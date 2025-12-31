@@ -1,7 +1,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -11,15 +11,21 @@ use geo::orient::{Direction, Orient};
 use geo::{Geometry, MultiPolygon, Polygon};
 
 use geojson::{Feature, FeatureCollection, GeoJson, Geometry as GjGeometry, Value};
+use glob::glob;
 
-/// Dissolve (union) all polygonal geometries in a GeoJSON file,
-/// write to an output .geojson file, and also write a Brotli-compressed
-/// copy with `.br` appended.
+/// Dissolve (union) polygonal geometries from one or more GeoJSON files
+/// (supporting glob patterns like `data/*.geojson`), write to an output
+/// .geojson file, and also write a Brotli-compressed copy with `.br` appended.
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
 struct Args {
-    /// Input GeoJSON file (Feature, FeatureCollection, or Geometry)
-    input: PathBuf,
+    /// Input GeoJSON file(s) or glob patterns
+    /// Examples:
+    ///   data/a.geojson data/b.geojson
+    ///   data/*.geojson
+    ///   data/**/*.geojson
+    #[arg(required = true)]
+    inputs: Vec<String>,
 
     /// Output GeoJSON filename (required). A .br file will also be written.
     #[arg(short, long)]
@@ -37,26 +43,39 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    // Read & parse GeoJSON
-    let text = fs::read_to_string(&args.input)
-        .with_context(|| format!("Failed to read input: {}", args.input.display()))?;
-    let gj: GeoJson = text.parse().context("Failed to parse input as GeoJSON")?;
-
-    // Collect all Polygons from the input (Polygon or MultiPolygon)
-    let mut polys: Vec<Polygon<f64>> = collect_polygons(&gj)?;
-
-    if polys.is_empty() {
-        bail!("No Polygon/MultiPolygon geometries found in the input.");
+    // Expand any glob patterns and collect all files
+    let input_files = expand_inputs(&args.inputs)?;
+    if input_files.is_empty() {
+        bail!("No input files matched the provided paths/patterns.");
     }
 
-    // Ensure consistent winding (outer CCW, holes CW) before boolean ops
-    polys = polys
+    // Collect polygons from ALL input files
+    let mut all_polys: Vec<Polygon<f64>> = Vec::new();
+
+    for path in &input_files {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("Failed to read input: {}", path.display()))?;
+
+        let gj: GeoJson = text
+            .parse()
+            .with_context(|| format!("Failed to parse input as GeoJSON: {}", path.display()))?;
+
+        let mut polys = collect_polygons(&gj)?;
+        all_polys.append(&mut polys);
+    }
+
+    if all_polys.is_empty() {
+        bail!("No Polygon/MultiPolygon geometries found in any input file.");
+    }
+
+    // Normalize ring orientation (outer CCW, holes CW) before boolean ops
+    all_polys = all_polys
         .into_iter()
         .map(|p| p.orient(Direction::Default))
         .collect();
 
-    // Dissolve: efficient union of many polygons
-    let dissolved: MultiPolygon<f64> = unary_union(&polys);
+    // Dissolve: efficient union of MANY polygons
+    let dissolved: MultiPolygon<f64> = unary_union(&all_polys);
 
     // Convert back to GeoJSON
     let dissolved_value = Value::from(&dissolved); // requires geojson's `geo-types` feature
@@ -87,11 +106,56 @@ fn main() -> Result<()> {
     let br_path = append_br(&args.out);
     write_brotli(&serialized, &br_path, args.br_quality, args.br_lgwin)?;
 
+    eprintln!("Processed {} file(s).", input_files.len());
+    for p in &input_files {
+        eprintln!("  - {}", p.display());
+    }
     eprintln!("Wrote:");
     eprintln!("  {}", args.out.display());
     eprintln!("  {}", br_path.display());
 
     Ok(())
+}
+
+/// Expand a list of input strings into concrete file paths.
+/// Each item can be a literal path or a glob pattern.
+fn expand_inputs(inputs: &[String]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+
+    for item in inputs {
+        if has_glob_chars(item) {
+            // Expand glob pattern
+            for entry in glob(item)
+                .with_context(|| format!("Invalid glob pattern: {item}"))?
+            {
+                match entry {
+                    Ok(path) if path.is_file() => files.push(path),
+                    Ok(path) if path.is_dir() => {
+                        // If a directory matched, you can choose to skip or recurse.
+                        // For now, skip directories.
+                        eprintln!("Skipping directory matched by glob: {}", path.display());
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("Glob error for pattern '{}': {}", item, e),
+                }
+            }
+        } else {
+            // Treat as a literal path
+            let p = Path::new(item).to_path_buf();
+            if p.is_file() {
+                files.push(p);
+            } else {
+                eprintln!("Skipping non-file path: {}", p.display());
+            }
+        }
+    }
+
+    Ok(files)
+}
+
+/// Detect if a string contains glob metacharacters.
+fn has_glob_chars(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[')
 }
 
 /// Traverse any kind of GeoJSON and collect Polygon parts as `geo::Polygon<f64>`.
