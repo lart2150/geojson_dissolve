@@ -1,12 +1,21 @@
 # GeoJSON Desolve Rust
 
-This simple application uses geo::algorithm::unary_union to desolve or create the union of one or more GeoJSON files. I created this because I was trying to combine very large GeoJSON files that took @turf/union longer then I wanted to find the union of.  This application for my usecase is over 200 times faster and 8 times less ram compared to @turf/union.
+This simple application dissolves (unions) one or more GeoJSON files into a single geometry. I created this because I was trying to combine very large GeoJSON files that took @turf/union longer then I wanted to find the union of.  This application for my usecase is over 200 times faster and 8 times less ram compared to @turf/union.
 
 
 - Accepts multiple input files and glob patterns (data/*.geojson, data/**/*.json).
-- Uses `geo`’s efficient `unary_union` to merge many polygons in one pass.
+- Merges every polygon in one pass with `i_overlay`, streaming inputs and outputs so peak RAM stays close to the size of the geometry itself.
 - Outputs a single `FeatureCollection` containing one `Feature`: the dissolved geometry (a `Polygon` or `MultiPolygon`).
 - Saves a brotli compressed copy of the geojson
+
+### A note on the boolean-op engine
+
+The union calls `i_overlay` directly instead of going through `geo::algorithm::unary_union`. `geo` is a thin wrapper over the same engine, but it pins older versions that cannot process real scan data: geo 0.32 (i_overlay 4.0.x) aborts on a 173 MB layer with a single ~204 GiB allocation request, and geo 0.33 (i_overlay 4.5.x) runs for 15+ minutes on a 316 MB layer without finishing. i_overlay 7 dissolves both in seconds.
+
+Two practical consequences:
+
+- **Don't downgrade `i_overlay`,** and don't reintroduce a `geo` dependency for the union.
+- **Union everything in one call.** Pre-merging subsets (per-file or batched) to "save memory" makes things *worse*: the engine's cost isn't linear in polygon count, and small subsets hit pathological cases far more often than the whole set does. One tile on its own can still hang the engine while all 221 tiles of its layer dissolve in seconds.
 
 
 ## Build

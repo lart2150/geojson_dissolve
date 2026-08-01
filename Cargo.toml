@@ -5,7 +5,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-geo = "0.32"
+# The boolean-op engine, used directly rather than through `geo`.
+#
+# `geo`'s `unary_union` is a thin wrapper over i_overlay, but geo 0.33 pins
+# i_overlay 4.5.x and that version cannot process this project's data: the
+# vzw5gcband layer (1.2M contours) runs for 15+ minutes without finishing,
+# and geo 0.32's i_overlay 4.0.x is worse still — it requests ~204 GiB in a
+# single allocation and aborts. i_overlay 7 dissolves the same layer in
+# about five seconds inside 1 GB. Keep this at 7.x or newer; see
+# `dissolves_pathological_layer` in tests/dissolve.rs.
+i_overlay = "7"
+# Only the geometry types are needed from the geo stack now (`geojson`'s
+# geo-types feature converts into them), so the heavy `geo` crate — and the
+# second, older copy of i_overlay it would drag in — is not a dependency.
+geo-types = "0.7"
 geojson = { version = "0.24", features = ["geo-types"] }
 serde_json = "1.0"
 clap = { version = "4.5", features = ["derive"] }

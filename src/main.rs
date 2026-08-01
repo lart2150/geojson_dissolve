@@ -1,5 +1,4 @@
 
-use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -9,9 +8,10 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 
-use geo::algorithm::unary_union;
-use geo::winding_order::Winding;
-use geo::{Coord, Geometry, LineString, MultiPolygon, Polygon};
+use geo_types::{Coord, Geometry, LineString, MultiPolygon, Polygon};
+use i_overlay::core::fill_rule::FillRule;
+use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::float::overlay::{FloatOverlay, OverlayOptions};
 
 use geojson::{GeoJson, Geometry as GjGeometry};
 use glob::glob;
@@ -58,22 +58,6 @@ struct Args {
     /// the pipeline is spending time / memory. No effect on output files.
     #[arg(short, long)]
     verbose: bool,
-
-    /// Maximum polygons fed to a single `unary_union` call. `0` (the
-    /// default) runs one global union — exact, matches what the legacy
-    /// HEAD code produced, and is the assumption baked into the
-    /// regression test. The boolean-op algorithm's working memory scales
-    /// poorly with input size, however, and can exceed tens of GB on
-    /// hundreds of thousands of polygons. Pass a positive value to
-    /// spatially sort the inputs and union them in batches of this size,
-    /// re-chunking the per-batch results across passes (alternating sort
-    /// axis x/y) until convergence, with a final global union at the end
-    /// to merge any disjoint remainder. Bounds peak working memory at the
-    /// cost of a slightly different polygon count where complex multi-way
-    /// overlaps can't all land in a single batch. Try `100`–`500` first
-    /// if a single-union run OOMs; drop lower if it still OOMs.
-    #[arg(long, default_value_t = 0)]
-    max_batch: usize,
 }
 
 fn main() -> Result<()> {
@@ -93,66 +77,30 @@ fn main() -> Result<()> {
         &format!("expanded {} input file(s)", input_files.len()),
     );
 
-    // Collect polygons from ALL input files. For each file we read, orient,
-    // and `unary_union` the file's polygons in isolation before adding them
-    // to the global pool. The data is tile-structured (one file per tile),
-    // so within a file there's heavy overlap that collapses easily —
-    // typically dozens of polygons per file merge into one or a few. That
-    // makes the global union's input dramatically smaller and avoids the
-    // OOM behavior of `unary_union` on hundreds of thousands of inputs.
+    // Collect polygons from ALL input files into one pool, then dissolve the
+    // whole pool in a single `dissolve` call.
+    //
+    // Do NOT be tempted to "help" the union by pre-merging subsets (per-file
+    // unions, spatially-sorted batches, and so on). It is slower and it is
+    // dangerous: the boolean-op engine has input-dependent pathological cases,
+    // and feeding it small subsets hits them far more often than one big call
+    // does. On this project's tile data, unioning a single 1.2 MB tile
+    // (1804 polygons, 32k vertices) on its own still loops forever, while all
+    // 221 tiles of that layer at once — 196,606 polygons, 4.15M vertices —
+    // dissolve in a couple of seconds inside 0.2 GB. See the
+    // `dissolves_whole_layer_promptly` regression test.
     let mut all_polys: Vec<Polygon<f64>> = Vec::new();
-    let mut total_raw: usize = 0;
 
     for (idx, path) in input_files.iter().enumerate() {
-        let mut file_polys: Vec<Polygon<f64>> = Vec::new();
-        ingest_polygons(path, &mut file_polys)
+        ingest_polygons(path, &mut all_polys)
             .with_context(|| format!("Failed to process input: {}", path.display()))?;
 
-        if !file_polys.is_empty() {
-            total_raw += file_polys.len();
-
-            // Round BEFORE the per-file union — ensures all vertices are
-            // on the 6dp grid even if any prior step (e.g. degenerate
-            // collapses) shifted them. Ingest already rounds, so this is
-            // mostly defensive.
-            for p in file_polys.iter_mut() {
-                round_polygon_in_place(p);
-                orient_default_in_place(p);
-            }
-
-            // Per-file union via the same batched path the global union
-            // uses, so `--max-batch N` bounds the per-file working memory
-            // too. With the default `0` this is just a single `unary_union`
-            // call (exact, no overhead) — appropriate for small files.
-            // Pass a small positive value when individual files contain
-            // hundreds of thousands of polygons.
-            if v {
-                eprintln!(
-                    "[verbose t+{:7.1}s]   per-file union of {} ({} polys, max_batch={})",
-                    t0.elapsed().as_secs_f64(),
-                    path.display(),
-                    file_polys.len(),
-                    args.max_batch,
-                );
-            }
-            let file_mp = batched_unary_union(file_polys, args.max_batch, false, t0);
-
-            // Round AFTER the union — snaps intersection vertices created
-            // by the sweep back to the 6dp grid so subsequent unions
-            // across files see consistent precision.
-            for mut p in file_mp.0 {
-                round_polygon_in_place(&mut p);
-                all_polys.push(p);
-            }
-        }
-
-        if v && (idx + 1) % 2 == 0 {
+        if v && (idx + 1) % 25 == 0 {
             eprintln!(
-                "[verbose t+{:7.1}s]   ingested + per-file unioned {}/{} files ({} raw polys -> {} accumulated)",
+                "[verbose t+{:7.1}s]   ingested {}/{} files ({} polys accumulated)",
                 t0.elapsed().as_secs_f64(),
                 idx + 1,
                 input_files.len(),
-                total_raw,
                 all_polys.len(),
             );
         }
@@ -164,27 +112,12 @@ fn main() -> Result<()> {
     log_stage(
         v,
         t0,
-        &format!(
-            "all inputs read + per-file unioned ({} raw polys -> {} after per-file union)",
-            total_raw,
-            all_polys.len()
-        ),
+        &format!("all inputs read ({} polys)", all_polys.len()),
     );
 
-    // Re-round BEFORE the global union and re-orient (no-op if already
-    // CCW exterior). Per-file post-union rounding already snapped these
-    // to the 6dp grid, so the round here is defensive.
-    for poly in all_polys.iter_mut() {
-        round_polygon_in_place(poly);
-        orient_default_in_place(poly);
-    }
-    log_stage(v, t0, "rounded + oriented");
-
-    // Dissolve via batched union when the polygon count exceeds
-    // `--max-batch`. Spatially sorts inputs, unions in chunks, re-chunks
-    // the per-chunk results, and repeats until convergence. Caps the
-    // working-memory peak of any single `unary_union` call.
-    let mut dissolved: MultiPolygon<f64> = batched_unary_union(all_polys, args.max_batch, v, t0);
+    // Dissolve. One call, full-precision input — see the note above.
+    let mut dissolved: MultiPolygon<f64> = dissolve(&all_polys);
+    drop(all_polys);
     log_stage(
         v,
         t0,
@@ -197,7 +130,7 @@ fn main() -> Result<()> {
     round_multipolygon_in_place(&mut dissolved);
     log_stage(v, t0, "rounded to 6 decimals");
 
-    // Stream the FeatureCollection JSON directly from the `geo::MultiPolygon`
+    // Stream the FeatureCollection JSON directly from the `MultiPolygon`
     // to both the plain `.geojson` and the Brotli-compressed `.br` file. This
     // skips the `geojson::Value` clone (which would otherwise materialize a
     // parallel `Vec<Vec<Vec<Vec<f64>>>>` copy of every coordinate) along with
@@ -228,225 +161,6 @@ fn log_stage(enabled: bool, t0: Instant, msg: &str) {
     if enabled {
         eprintln!("[verbose t+{:7.1}s] {}", t0.elapsed().as_secs_f64(), msg);
     }
-}
-
-/// Compute a `unary_union` of `polys` using a hierarchical doubling strategy.
-///
-/// Each round:
-///   1. Spatially sort by exterior-bbox center (alternating x/y axis).
-///   2. Chunk into batches of the current size; `unary_union` each batch.
-///   3. Round per-batch output to the 6dp grid so adjacent rounds' results
-///      line up at intersection vertices.
-///   4. Double the batch size for the next round.
-///
-/// As polygons merge round-by-round, the polygon count drops and the batch
-/// size grows; eventually the batch size reaches the remaining polygon
-/// count and a single final `unary_union` merges what's left (now a much
-/// smaller set than the original input, so it can't OOM the way an
-/// up-front single union would).
-///
-/// Doubling is the key to "fewest output polygons": each round's larger
-/// batches catch overlaps that span the previous round's batch boundaries,
-/// so polygons that wouldn't merge under a fixed small batch size do
-/// eventually find each other.
-///
-/// Diminishing-returns termination still applies — two consecutive rounds
-/// reducing the count by < 1% (floor 2) ends the loop early so we don't
-/// churn on residual disjoint polygons.
-///
-/// `max_batch == 0` disables batching and runs a single global `unary_union`.
-fn batched_unary_union(
-    mut polys: Vec<Polygon<f64>>,
-    max_batch: usize,
-    verbose: bool,
-    t0: Instant,
-) -> MultiPolygon<f64> {
-    if max_batch == 0 || polys.len() <= max_batch {
-        let mp = unary_union(&polys);
-        drop(polys);
-        return mp;
-    }
-
-    let mut current_batch = max_batch.max(2);
-    let mut sort_y = false; // first round sorts by x; alternates each round
-    sort_polys(&mut polys, sort_y);
-    log_stage(verbose, t0, "batched_union: initial sort (x) done");
-
-    let mut round: usize = 0;
-    let mut consecutive_no_progress: u32 = 0;
-
-    loop {
-        round += 1;
-        let prev_len = polys.len();
-        let batches = prev_len.div_ceil(current_batch);
-        log_stage(
-            verbose,
-            t0,
-            &format!(
-                "batched_union round {} ({} polys, {} batch(es) of <= {}, sort axis={})",
-                round,
-                prev_len,
-                batches,
-                current_batch,
-                if sort_y { "y" } else { "x" }
-            ),
-        );
-
-        // If a single batch covers the whole set, do one final `unary_union`
-        // on the lot. By this point the polygon count has been reduced
-        // through earlier rounds, so this call is much smaller than the
-        // original input would have been.
-        if current_batch >= prev_len {
-            let mp = unary_union(&polys);
-            drop(polys);
-            log_stage(
-                verbose,
-                t0,
-                &format!(
-                    "batched_union round {} final-single ({} polys -> {} output polys)",
-                    round,
-                    prev_len,
-                    mp.0.len()
-                ),
-            );
-            return mp;
-        }
-
-        let mut next: Vec<Polygon<f64>> = Vec::new();
-        for (i, chunk) in polys.chunks(current_batch).enumerate() {
-            let mp = unary_union(chunk);
-            // Re-snap each per-batch output to the 6dp grid so the next
-            // round sees consistent precision (intersection vertices from
-            // the sweep are full f64 and won't line up with adjacent
-            // batches' vertices otherwise).
-            for mut p in mp.0 {
-                round_polygon_in_place(&mut p);
-                next.push(p);
-            }
-            if verbose && (i + 1) % 2000 == 0 {
-                eprintln!(
-                    "[verbose t+{:7.1}s]   round {} batch {}/{} done ({} polys produced so far)",
-                    t0.elapsed().as_secs_f64(),
-                    round,
-                    i + 1,
-                    batches,
-                    next.len(),
-                );
-            }
-        }
-        log_stage(
-            verbose,
-            t0,
-            &format!(
-                "batched_union round {} done ({} -> {} polys, next batch will be {})",
-                round,
-                prev_len,
-                next.len(),
-                current_batch.saturating_mul(2),
-            ),
-        );
-
-        // Hard-no-progress termination only: if a round merged exactly
-        // zero polygons we treat that round as wasted. Two consecutive
-        // zero-progress rounds (meaning even the doubled batch size
-        // couldn't catch any new overlaps) ends the loop. We deliberately
-        // *don't* apply a percentage threshold here — the user's goal is
-        // the fewest output polygons possible, so every merge counts and
-        // we let doubling keep growing until either everything is merged
-        // (the final-single-union path above) or no merges remain.
-        let reduction = prev_len.saturating_sub(next.len());
-        if reduction == 0 {
-            consecutive_no_progress += 1;
-            if consecutive_no_progress >= 2 {
-                log_stage(
-                    verbose,
-                    t0,
-                    &format!(
-                        "batched_union no merges in round {} ({} polys); returning as-is",
-                        round,
-                        next.len()
-                    ),
-                );
-                return MultiPolygon::new(next);
-            }
-        } else {
-            consecutive_no_progress = 0;
-        }
-
-        // Safety net: cap rounds to prevent pathological infinite loops.
-        // `log2(2^50) = 50`-ish doublings is plenty of headroom past any
-        // realistic input size.
-        if round >= 50 {
-            log_stage(
-                verbose,
-                t0,
-                &format!(
-                    "batched_union round cap reached at round {} ({} polys); returning as-is",
-                    round,
-                    next.len()
-                ),
-            );
-            return MultiPolygon::new(next);
-        }
-
-        polys = next;
-        // Double the batch size for the next round (capped to the current
-        // polygon count so we don't overshoot — the next-round entry
-        // check will then trigger the final single union).
-        current_batch = current_batch.saturating_mul(2).min(polys.len());
-        sort_y = !sort_y;
-        sort_polys(&mut polys, sort_y);
-    }
-}
-
-/// Sort polygons by the requested axis of their exterior-bbox center.
-fn sort_polys(polys: &mut [Polygon<f64>], by_y: bool) {
-    polys.sort_by(|a, b| {
-        let (ka, kb) = if by_y {
-            (bbox_center_y(a), bbox_center_y(b))
-        } else {
-            (bbox_center_x(a), bbox_center_x(b))
-        };
-        ka.partial_cmp(&kb).unwrap_or(Ordering::Equal)
-    });
-}
-
-/// X-coordinate of the bounding-box center of a polygon's exterior ring.
-fn bbox_center_x(p: &Polygon<f64>) -> f64 {
-    let coords = &p.exterior().0;
-    if coords.is_empty() {
-        return 0.0;
-    }
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    for c in coords {
-        if c.x < min_x {
-            min_x = c.x;
-        }
-        if c.x > max_x {
-            max_x = c.x;
-        }
-    }
-    (min_x + max_x) * 0.5
-}
-
-/// Y-coordinate of the bounding-box center of a polygon's exterior ring.
-fn bbox_center_y(p: &Polygon<f64>) -> f64 {
-    let coords = &p.exterior().0;
-    if coords.is_empty() {
-        return 0.0;
-    }
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for c in coords {
-        if c.y < min_y {
-            min_y = c.y;
-        }
-        if c.y > max_y {
-            max_y = c.y;
-        }
-    }
-    (min_y + max_y) * 0.5
 }
 
 /// Expand a list of input strings into concrete file paths.
@@ -528,23 +242,14 @@ fn ingest_polygons(path: &Path, out: &mut Vec<Polygon<f64>>) -> Result<()> {
         let iter = geojson::FeatureIterator::<_, StreamFeature>::new(reader);
         for feat in iter {
             let feat = feat.context("Failed to read feature from FeatureCollection")?;
+            // Polygons go into the pool at full input precision. Rounding
+            // happens once, after the union — snapping coordinates before a
+            // boolean op perturbs vertices for no benefit here (adjacent
+            // tiles already share bit-identical boundary coordinates) and
+            // only gives the engine more chances to misbehave.
             match feat.geometry {
-                Some(RawGeom::Polygon(mut p)) => {
-                    // Snap each input polygon's vertices to a 6-decimal grid
-                    // (≈11 cm) so near-coincident boundary vertices in
-                    // adjacent tiles collide on the same grid points. Without
-                    // this, `unary_union` treats edges that differ by 1 ULP
-                    // of f64 as distinct and produces sliver gaps along tile
-                    // boundaries (and unmerged seam polygons when batched).
-                    round_polygon_in_place(&mut p);
-                    out.push(p);
-                }
-                Some(RawGeom::MultiPolygon(mp)) => {
-                    for mut p in mp.0 {
-                        round_polygon_in_place(&mut p);
-                        out.push(p);
-                    }
-                }
+                Some(RawGeom::Polygon(p)) => out.push(p),
+                Some(RawGeom::MultiPolygon(mp)) => out.extend(mp.0),
                 Some(RawGeom::Other) | None => {
                     // Ignore Points / LineStrings / null geometries.
                 }
@@ -580,24 +285,15 @@ fn ingest_polygons(path: &Path, out: &mut Vec<Polygon<f64>>) -> Result<()> {
     Ok(())
 }
 
-/// Convert a GeoJSON geometry to `geo::Geometry<f64>`, snap each resulting
-/// polygon's vertices to a 6-decimal grid, and push into the vector.
-/// Consumes `geom` — no clone.
+/// Convert a GeoJSON geometry to `geo::Geometry<f64>` and push any polygonal
+/// parts into the vector at full input precision. Consumes `geom` — no clone.
 fn push_geometry(polys: &mut Vec<Polygon<f64>>, geom: GjGeometry) -> Result<()> {
     let g: Geometry<f64> = Geometry::try_from(geom)
         .context("Failed converting GeoJSON geometry to geo::Geometry")?;
 
     match g {
-        Geometry::Polygon(mut p) => {
-            round_polygon_in_place(&mut p);
-            polys.push(p);
-        }
-        Geometry::MultiPolygon(mp) => {
-            for mut p in mp.0 {
-                round_polygon_in_place(&mut p);
-                polys.push(p);
-            }
-        }
+        Geometry::Polygon(p) => polys.push(p),
+        Geometry::MultiPolygon(mp) => polys.extend(mp.0),
         _ => {
             // ignore non-polygonal geometries
         }
@@ -742,15 +438,86 @@ impl<A: Write, B: Write> Write for TeeWriter<A, B> {
     }
 }
 
-/// Orient a polygon to default winding (exterior CCW, holes CW) in place —
-/// reverses the existing `Vec<Coord>` only when needed, no fresh allocations.
-fn orient_default_in_place(p: &mut Polygon<f64>) {
-    p.exterior_mut(|ls: &mut LineString<f64>| ls.make_ccw_winding());
-    p.interiors_mut(|interiors: &mut [LineString<f64>]| {
-        for ls in interiors.iter_mut() {
-            ls.make_cw_winding();
+/// Dissolve every polygon in `polys` into a single `MultiPolygon`.
+///
+/// This is `geo::algorithm::unary_union` reimplemented against a current
+/// i_overlay: flatten every ring of every polygon into one flat list of
+/// subject contours, then overlay with `Subject` / `Positive` so that
+/// counter-clockwise exteriors fill and clockwise holes punch out. It matches
+/// what geo 0.33.1 does in `src/algorithm/bool_ops/mod.rs`, minus geo's
+/// pinned-and-broken engine version — see the note in Cargo.toml.
+///
+/// One call for the whole input. Do not pre-merge subsets to "help" it: the
+/// engine's cost is not linear in the polygon count and small subsets are
+/// likelier to land on a pathological case than the full set is.
+fn dissolve(polys: &[Polygon<f64>]) -> MultiPolygon<f64> {
+    let mut subject: Vec<Vec<[f64; 2]>> = Vec::new();
+    for p in polys {
+        push_contour(&mut subject, p.exterior(), true);
+        for hole in p.interiors() {
+            push_contour(&mut subject, hole, false);
         }
+    }
+
+    let shapes = FloatOverlay::with_subj_custom(
+        &subject,
+        OverlayOptions::<f64>::ogc(),
+        Default::default(),
+    )
+    .overlay(OverlayRule::Subject, FillRule::Positive);
+    drop(subject);
+
+    MultiPolygon(shapes.into_iter().map(polygon_from_shape).collect())
+}
+
+/// Append `ring` to `subject` as an i_overlay contour.
+///
+/// Two conversions happen here: i_overlay contours are *implicitly* closed, so
+/// the duplicated final coordinate GeoJSON/geo rings carry is dropped; and the
+/// winding is normalized for the `Positive` fill rule — exteriors
+/// counter-clockwise, holes clockwise — regardless of how the input was wound.
+fn push_contour(subject: &mut Vec<Vec<[f64; 2]>>, ring: &LineString<f64>, exterior: bool) {
+    // A closed ring needs 4 coordinates to bound any area; anything shorter
+    // contributes nothing to the union.
+    if ring.0.len() < 4 {
+        return;
+    }
+    let mut contour: Vec<[f64; 2]> = ring.0[..ring.0.len() - 1]
+        .iter()
+        .map(|c| [c.x, c.y])
+        .collect();
+    if (signed_area(&contour) > 0.0) != exterior {
+        contour.reverse();
+    }
+    subject.push(contour);
+}
+
+/// Twice-the-signed-area / 2 (the shoelace formula) for an implicitly closed
+/// contour. Positive means counter-clockwise.
+fn signed_area(ring: &[[f64; 2]]) -> f64 {
+    let n = ring.len();
+    let mut acc = 0.0;
+    for i in 0..n {
+        let j = if i + 1 == n { 0 } else { i + 1 };
+        acc += ring[i][0] * ring[j][1] - ring[j][0] * ring[i][1];
+    }
+    acc * 0.5
+}
+
+/// Convert one i_overlay output shape (exterior contour first, then holes)
+/// back into a `Polygon`, re-closing each ring the way geo-types expects.
+fn polygon_from_shape(shape: Vec<Vec<[f64; 2]>>) -> Polygon<f64> {
+    let mut rings = shape.into_iter().map(|path| {
+        let mut ls = LineString(
+            path.into_iter()
+                .map(|[x, y]| Coord { x, y })
+                .collect::<Vec<_>>(),
+        );
+        ls.close();
+        ls
     });
+    let exterior = rings.next().unwrap_or_else(|| LineString(Vec::new()));
+    Polygon::new(exterior, rings.collect())
 }
 
 /// Round a scalar to 6 decimal places. Uses round-to-nearest (not truncation)
