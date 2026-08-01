@@ -1,0 +1,134 @@
+name: build
+
+# Builds optimized binaries for Windows and Linux.
+#
+#   push / PR / manual  -> binaries are attached to the run as artifacts
+#   push of a `v*` tag  -> the same binaries are attached to a GitHub Release
+#
+# Only first-party actions plus the preinstalled `rustup` and `gh` CLIs are
+# used, so there are no third-party actions in the supply chain for a job that
+# produces release artifacts.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer push to the same branch/tag makes an in-flight build obsolete.
+# Tag builds are never cancelled — they produce release assets.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep incremental artifacts out of CI: every run starts cold anyway, and
+  # incremental compilation only inflates what gets cached.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: geojson_dissolve
+            asset: geojson_dissolve-linux-x86_64
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: geojson_dissolve.exe
+            asset: geojson_dissolve-windows-x86_64.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runners ship a Rust toolchain, but not necessarily one new enough
+      # for this crate's edition (2024 needs >= 1.85), so pin to current stable.
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+          rustc --version
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ matrix.name }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ matrix.name }}-cargo-
+
+      # `--locked` makes CI fail on a stale Cargo.lock rather than silently
+      # resolving different dependency versions than the ones tested locally.
+      # That matters here: the pinned i_overlay version is load-bearing (see
+      # the note in Cargo.toml).
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # Two tests run here: `dissolves_self_contained_inputs` (builds its own
+      # geometry) and `dissolves_committed_spacex_fixture` (750 KB of real
+      # tiles committed under tests/fixtures, byte-compared — this also pins
+      # coordinate formatting identically on Linux and Windows). The two tests
+      # that need the gitignored test/ directory (hundreds of MB of scan data)
+      # skip themselves, so full-scale regressions still have to be caught
+      # locally with `cargo test --release`.
+      - name: Test
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+          ls -l dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: attach to release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l dist
+          # Re-running a tag build should refresh the assets, not fail on an
+          # already-existing release.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes
+          fi

@@ -27,3 +27,8 @@ brotli = "8.0.2"
 glob = "0.3"
 mimalloc = "0.1"
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+# Already a runtime dependency; integration tests need it declared separately
+# to parse the binary's output when asserting on it.
+serde_json = "1.0"
